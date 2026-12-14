@@ -245,22 +245,15 @@ jobs:
           grep 'fwprep: lse' install.log | awk '{d+=$4; l+=$6} END {
             printf "LSE sites: %d rewritten, %d left to ikernel (%.2f%% rewritten)\n", d, l, d+l ? 100*d/(d+l) : 0 }' \
             | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Programs of the firmware
+      - name: Layout (where more trampolines could go)
         run: |
-          R="$IDROID_LOCAL_DIR/root"
-          ls "$R/usr/bin" "$R/bin" 2>/dev/null | head -80 || true
-          for cmd in "/usr/bin/plutil -p /System/Library/CoreServices/SystemVersion.plist" \
-                     "/usr/bin/defaults read /System/Library/CoreServices/SystemVersion.plist" \
-                     "/bin/ls /System/Library" "/usr/bin/sw_vers"; do
-            bin=${cmd%% *}
-            [ -e "$R$bin" ] || { echo "== $bin: not in the firmware"; continue; }
-            echo "== $cmd"
-            timeout 120 scripts/run.sh $cmd 2>&1 | tail -25
-            echo "== exit ${PIPESTATUS[0]}" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
+          DIR=$(dirname "$(find "$IDROID_LOCAL_DIR/root" -name 'dyld_shared_cache_arm64e' | head -1)")
+          build/host/fwprep lse-layout "$DIR" | tee layout.txt | tail -80
       - name: Boot (launchd, 4 minutes)
         run: |
-          (timeout 240 scripts/run.sh /sbin/launchd > boot.log 2>&1 || true)
+          # In the background: iOS's processes outlive ikernel's first one, and the job ends them.
+          setsid scripts/run.sh /sbin/launchd > boot.log 2>&1 < /dev/null &
+          sleep 240
           wc -l boot.log
           grep -E -i 'illegal instruction|crash|fault' boot.log | head -60 || true
           echo "Processes seen in the boot's log:" >> "$GITHUB_STEP_SUMMARY"
@@ -268,10 +261,12 @@ jobs:
             printf '%s: %s lines\n' "$p" "$(grep -c "$p" boot.log)" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           tail -60 boot.log
+          pkill -9 -f ikernel || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: firmware-logs
           path: |
             install.log
+            layout.txt
             boot.log

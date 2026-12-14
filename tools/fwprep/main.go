@@ -42,6 +42,8 @@ func main() {
 		err = extractCmd(os.Args[2:])
 	case "cache":
 		err = cacheCmd(os.Args[2:])
+	case "lse-layout":
+		err = lseLayoutCmd(os.Args[2:])
 	case "camera":
 		err = cameraCmd(os.Args[2:])
 	case "registry":
