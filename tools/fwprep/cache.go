@@ -242,6 +242,8 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // LDAPR (RCpc, Armv8.3) becomes LDAR, whose ordering is stronger, only for a host without
 // RCpc (Options.Ldar): on one that has it LDAR would be the slower. The cache has some
 // 166,000 of them.
+// A host without LSE2 (Options.NoLse2) gets one check in each copy of objc_msgSend: see
+// emptySlotCheck.
 // Only instruction sections are looked at: the cache's executable mappings also hold
 // strings and constants, which a pattern of 19 fixed bits would match now and then.
 const (
@@ -275,7 +277,51 @@ const (
 	ldaprMask      = 0x3FFFFC00
 	ldapr          = 0x38BFC000 // LDAPR{B,H} Wt/Xt, [Xn] (size in bits 31:30)
 	ldar           = 0x08DFFC00 // LDAR{B,H} Wt/Xt, [Xn]
+	bucketLoad     = 0xA8FF25B1 // LDP X17, X9, [X13], #-16
+	bucketCompare  = 0xEB01013F // CMP X9, X1
+	bucketSign     = 0xCA01014A // EOR X10, X10, X1
+	branchCondMask = 0xFF00001F
+	branchNE       = 0x54000001 // B.NE label
+	cbzX9          = 0xB4000009 // CBZ X9, label
 )
+
+// emptySlotCheck is what the word at off becomes on a host without LSE2, or 0 where it stays.
+// A method cache's entry is 16 bytes, the method's address and its selector. libobjc fills an
+// empty one with a single STP, and objc_msgSend and its kin read it with a single LDP, with no
+// lock: that needs the 16 bytes to be seen whole, which only LSE2 (Armv8.4) promises. Without
+// it the new selector can be read with the old address, 0, and the call jumps there.
+//
+//	    ldp  x17, x9, [x13], #-16
+//	    cmp  x9, x1
+//	    b.ne next
+//	hit: eor x10, x10, x1    <- becomes cbz x17, miss
+//	    ...
+//	next: cbz x9, miss
+//
+// The EOR is the first half of the value that checks the address's signature. Those checks are
+// in their plain forms (plainPauth), so nothing uses it. The function's second loop branches
+// back to hit, so one check does for both. An address read with no selector goes to miss as it
+// is, and _cache_getImp has such a check of its own. start and end are the section's.
+func emptySlotCheck(b []byte, off, start, end uint64) uint32 {
+	if le.Uint32(b[off:]) != bucketSign || off < start+12 ||
+		le.Uint32(b[off-12:]) != bucketLoad || le.Uint32(b[off-8:]) != bucketCompare {
+		return 0
+	}
+	target := func(at uint64, w uint32) uint64 { return at + uint64(int64(int32(w<<8)>>13)*4) } // imm19
+	bne := le.Uint32(b[off-4:])
+	if bne&branchCondMask != branchNE {
+		return 0
+	}
+	next := target(off-4, bne)
+	if next < start || next+4 > end {
+		return 0
+	}
+	cbz := le.Uint32(b[next:])
+	if cbz&branchCondMask != cbzX9 {
+		return 0
+	}
+	return cbz64(off, 17, target(next, cbz))
+}
 
 // plainLdapr is LDAPR's LDAR, or 0 where w is no LDAPR.
 func plainLdapr(w uint32) uint32 {
@@ -383,6 +429,9 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 					}
 					if p == 0 && o.Ldar {
 						p = plainLdapr(w)
+					}
+					if p == 0 && o.NoLse2 {
+						p = emptySlotCheck(b, off, from, from+ssize)
 					}
 					if p != 0 {
 						le.PutUint32(b[off:], p)
@@ -658,6 +707,7 @@ func applyCodePatches(b []byte) (int, error) {
 type Options struct {
 	Ldar    bool // LDAPR to LDAR: for a host without RCpc
 	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	NoLse2  bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
@@ -673,12 +723,14 @@ func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
 	return Options{
 		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
 		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
+		NoLse2:  linux && arm64 && !hwcap(hwcapUSCAT),
 	}
 }
 
 const (
 	atHWCap    = 16
 	hwcapLRCPC = 1 << 15
+	hwcapUSCAT = 1 << 25 // LSE2
 	hwcapPACA  = 1 << 30
 )
 
@@ -963,6 +1015,7 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()
