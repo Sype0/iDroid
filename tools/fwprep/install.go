@@ -278,6 +278,12 @@ func install(args []string) error {
 	if err := patchCache(cacheDir); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
 	}
+	if HostOptions().NoLse {
+		step("lse")
+		if err := rewriteLseCache(cacheDir); err != nil {
+			return fmt.Errorf("shared cache, LSE: %w", err)
+		}
+	}
 
 	step("registry")
 	treePath := img(fw.deviceTree)

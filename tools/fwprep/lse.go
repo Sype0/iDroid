@@ -4,8 +4,6 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"sort"
 )
 
 // LSE (Armv8.1 atomics) for a host without them (Options.NoLse): Cortex-A53/A55-less
@@ -155,9 +153,17 @@ const lseRedZone = 128
 // lseMaxWords is the most words a trampoline takes.
 const lseMaxWords = 32
 
-// lseTrampoline is the code at `at` that does in, then branches to back. Branches within it
-// are relative, so only the last one depends on where it is.
+// lseTrampoline is the code at `at` that does in, then branches to back.
 func lseTrampoline(in lseInsn, at, back uint64) []uint32 {
+	c := lseCode(in, 0)
+	c[len(c)-1] = branch(at+uint64(len(c)-1)*4, back)
+	return c
+}
+
+// lseCode does in and returns (RET): a body that sites call (lseCache). Its branches are
+// relative: it runs wherever it is put. spExtra is how far SP is below the site's when it
+// starts (a stub's saved X30), which an SP-based address takes back.
+func lseCode(in lseInsn, spExtra uint32) []uint32 {
 	used := map[uint32]bool{in.rs: true, in.rt: true, in.rn: true}
 	if in.kind == lseCASP {
 		used[in.rs+1], used[in.rt+1] = true, true
@@ -205,7 +211,7 @@ func lseTrampoline(in lseInsn, at, back uint64) []uint32 {
 		}
 	}
 	if in.rn == 31 {
-		emit(encAddFromSP(base, frame))
+		emit(encAddFromSP(base, frame+spExtra))
 	}
 	x := in.size == 3
 	full := in.acq && in.rel
@@ -310,181 +316,9 @@ func lseTrampoline(in lseInsn, at, back uint64) []uint32 {
 		}
 	}
 	emit(encAddSP(frame))
-	emit(branch(at+uint64(len(c)*4), back))
+	emit(insnRet)
 	if len(c) > lseMaxWords {
 		panic(fmt.Sprintf("lse trampoline of %d words", len(c)))
 	}
 	return c
-}
-
-// ---- placing them ----
-
-// lseReach is how far a trampoline may be from its site: B's ±128 MiB, less a margin.
-const lseReach = 128<<20 - 1<<16
-
-type lsePool struct {
-	addr, off, end uint64 // the free span's next address, its file offset; its end address
-}
-
-type lseSite struct{ addr, off uint64 }
-
-// lseRewriter gathers one cache file's sites and the padding they may use, then rewrites them.
-type lseRewriter struct {
-	pools []lsePool
-	sites []lseSite
-}
-
-// addImage notes the LSE sites and the padding of the image whose header is at file offset h in
-// mapping m, given its load commands. keep says its code must not change.
-func (r *lseRewriter) addImage(b []byte, m mapping, h uint64, cmds [][3]uint64, keep bool) {
-	type span struct{ lo, hi uint64 }
-	var segs, taken []span
-	cmdsEnd := h + 32 + uint64(le.Uint32(b[h+20:]))
-	hva := m.addr + h - m.foff
-	taken = append(taken, span{hva, m.addr + cmdsEnd - m.foff})
-	for _, c := range cmds {
-		lc, size := c[0], c[2]
-		if c[1] != lcSegment64 || size < 72 {
-			continue
-		}
-		vmaddr, vmsize := le.Uint64(b[lc+24:]), le.Uint64(b[lc+32:])
-		maxprot := le.Uint32(b[lc+56:])
-		if maxprot&4 != 0 {
-			segs = append(segs, span{vmaddr, vmaddr + vmsize})
-		}
-		nsects := uint64(le.Uint32(b[lc+64:]))
-		for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
-			addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
-			taken = append(taken, span{addr, addr + ssize})
-			if keep || flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
-				continue
-			}
-			from := m.foff + addr - m.addr
-			for off := from; off+4 <= from+ssize; off += 4 {
-				if _, ok := decodeLse(le.Uint32(b[off:])); ok && !lsePatched(m.addr+off-m.foff) {
-					r.sites = append(r.sites, lseSite{m.addr + off - m.foff, off})
-				}
-			}
-		}
-	}
-	if keep {
-		return
-	}
-	sort.Slice(taken, func(i, j int) bool { return taken[i].lo < taken[j].lo })
-	for _, s := range segs {
-		lo, hi := max(s.lo, m.addr), min(s.hi, m.addr+m.size)
-		for _, t := range taken {
-			if t.hi <= lo || t.lo >= hi {
-				continue
-			}
-			if t.lo > lo {
-				r.addFree(b, m, lo, t.lo)
-			}
-			lo = max(lo, t.hi)
-		}
-		if lo < hi {
-			r.addFree(b, m, lo, hi)
-		}
-	}
-}
-
-// lsePatched says whether addr is in a code patch's words, of any cache: those are checked
-// against the firmware's own instructions, so they stay as they are (and trap).
-func lsePatched(addr uint64) bool {
-	for _, list := range [][]codePatch{codePatches, watchCodePatches, macCodePatches} {
-		for _, p := range list {
-			if addr >= p.addr && addr < p.addr+uint64(max(len(p.words), len(p.expect)))*4 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// addFree adds what is zero in [lo, hi), in runs of at least a trampoline.
-func (r *lseRewriter) addFree(b []byte, m mapping, lo, hi uint64) {
-	lo = (lo + 15) &^ 15
-	hi &^= 3
-	for lo < hi {
-		// Skip what is not zero, then take the zero run.
-		for lo < hi && le.Uint32(b[m.foff+lo-m.addr:]) != 0 {
-			lo += 4
-		}
-		end := lo
-		for end < hi && le.Uint32(b[m.foff+end-m.addr:]) == 0 {
-			end += 4
-		}
-		// Leave a word at each end: what follows padding may count on its alignment, not on it
-		// being zero, but a word of zeros costs nothing.
-		if end-lo >= 4*lseMaxWords+16 {
-			r.pools = append(r.pools, lsePool{addr: lo + 8, off: m.foff + lo + 8 - m.addr, end: end - 8})
-		}
-		lo = end
-	}
-}
-
-// apply rewrites the sites, each into the nearest pool with room: (rewritten, left).
-func (r *lseRewriter) apply(b []byte) (int, int) {
-	sort.Slice(r.pools, func(i, j int) bool { return r.pools[i].addr < r.pools[j].addr })
-	sort.Slice(r.sites, func(i, j int) bool { return r.sites[i].addr < r.sites[j].addr })
-	n := len(r.pools)
-	// Disjoint sets skipping full pools: next[i] leads to the first open pool at or after i (n:
-	// none), prev[i+1] to one more than the last open pool at or before i (0: none).
-	next, prev := make([]int, n+1), make([]int, n+1)
-	for i := range next {
-		next[i], prev[i] = i, i
-	}
-	find := func(p []int, i int) int {
-		for p[i] != i {
-			p[i] = p[p[i]]
-			i = p[i]
-		}
-		return i
-	}
-	done := 0
-	for _, s := range r.sites {
-		in, _ := decodeLse(le.Uint32(b[s.off:]))
-		at := sort.Search(n, func(i int) bool { return r.pools[i].addr >= s.addr })
-		pick := -1
-		for _, cand := range []int{find(next, at), find(prev, at) - 1} {
-			if cand < 0 || cand >= n || dist(r.pools[cand].addr, s.addr) > lseReach {
-				continue
-			}
-			if pick < 0 || dist(r.pools[cand].addr, s.addr) < dist(r.pools[pick].addr, s.addr) {
-				pick = cand
-			}
-		}
-		if pick < 0 {
-			continue
-		}
-		p := &r.pools[pick]
-		words := lseTrampoline(in, p.addr, s.addr+4)
-		for i, w := range words {
-			le.PutUint32(b[p.off+uint64(i)*4:], w)
-		}
-		le.PutUint32(b[s.off:], branch(s.addr, p.addr))
-		size := uint64(len(words)) * 4
-		p.addr += size
-		p.off += size
-		// An open pool has room for any trampoline.
-		if p.end-p.addr < 4*lseMaxWords {
-			next[pick], prev[pick+1] = pick+1, pick
-		}
-		done++
-	}
-	return done, len(r.sites) - done
-}
-
-func dist(a, b uint64) uint64 {
-	if a > b {
-		return a - b
-	}
-	return b - a
-}
-
-// report says on stderr how many sites a file has and how many were rewritten.
-func (r *lseRewriter) report(path string, done, left int) {
-	if done+left > 0 {
-		fmt.Fprintf(os.Stderr, "fwprep: lse %s: %d rewritten, %d left to ikernel\n", path, done, left)
-	}
 }

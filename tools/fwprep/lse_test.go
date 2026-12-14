@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math/rand"
 	"os"
@@ -102,11 +103,12 @@ func lseModel(in lseInsn, regs *[31]uint64, mem []byte, off int) {
 
 // lseCase is an instruction, the registers and the memory it starts with.
 type lseCase struct {
-	in    lseInsn
-	regs  [31]uint64
-	nzcv  uint64
-	mem   [32]byte // the operand first
-	words []uint32 // run at 0x1000, ending in a branch to 0x1800
+	in     lseInsn
+	regs   [31]uint64
+	nzcv   uint64
+	mem    [32]byte // the operand first
+	words  []uint32 // run at 0x1000, ending in a branch to 0x1800
+	lrGone bool     // X30 is the site's BL's: not compared
 }
 
 // lseCases are n random instructions.
@@ -241,6 +243,9 @@ func runLse(t *testing.T, bin string, cases []lseCase) {
 		}
 		want, wantMem := before, c.mem
 		lseModel(c.in, &want, wantMem[:], 0)
+		if c.lrGone {
+			want[30] = after[30]
+		}
 		if after != want || mem != wantMem || nzcv != c.nzcv || spDelta != 0 || redzone != 1 {
 			fails++
 			if fails <= 10 {
@@ -266,6 +271,34 @@ func TestLseTrampolinesRun(t *testing.T) {
 	runLse(t, bin, cases)
 }
 
+// TestLseBodiesRun runs the shared bodies as sites call them: by a BL (the site's X30 is free)
+// and through a stub.
+func TestLseBodiesRun(t *testing.T) {
+	bin := lseHarness(t, false, "testdata/lseharness.c")
+	n := 20000
+	if v := os.Getenv("LSE_CASES"); v != "" {
+		fmt.Sscan(v, &n)
+	}
+	var cases []lseCase
+	for _, c := range lseCases(n) {
+		if !lseNamesX30(c.in) { // those get a loop of their own (TestLseTrampolinesRun)
+			cases = append(cases, c)
+		}
+	}
+	for i := range cases {
+		in := cases[i].in
+		if i%2 == 0 { // bl body; b 0x1800; body at 0x1040
+			cases[i].words = append([]uint32{bl(0x1000, 0x1040), branch(0x1004, 0x1800)}, make([]uint32, 14)...)
+			cases[i].words = append(cases[i].words, lseCode(in, 0)...)
+			cases[i].lrGone = true
+		} else { // the stub at 0x1000, then the body
+			cases[i].words = append([]uint32{insnStrX30Pre, bl(0x1004, 0x1040), insnLdrX30Post, branch(0x100C, 0x1800)}, make([]uint32, 12)...)
+			cases[i].words = append(cases[i].words, lseCode(in, lseStubSP)...)
+		}
+	}
+	runLse(t, bin, cases)
+}
+
 // TestLseEmulationRuns runs the instructions themselves: on a host without LSE each traps and
 // ikernel's software LSE (kernel/lse.cpp) does it; on one with LSE they check lseModel.
 func TestLseEmulationRuns(t *testing.T) {
@@ -286,44 +319,91 @@ func TestLseEncodeRoundTrip(t *testing.T) {
 	}
 }
 
-// TestLseRewriteImage rewrites an image's LSE site into its segment's padding.
-func TestLseRewriteImage(t *testing.T) {
-	for _, name := range []string{"/usr/lib/libobjc.A.dylib", "/usr/lib/system/libcorecrypto.dylib"} {
-		b, m := pauthImage(name)
-		lc := m.foff + 32
-		binary.LittleEndian.PutUint64(b[lc+24:], m.addr) // vmaddr
-		binary.LittleEndian.PutUint64(b[lc+32:], m.size) // vmsize
-		binary.LittleEndian.PutUint32(b[lc+56:], 5)      // maxprot r-x
-		const ldaddal = 0xF8E10062                       // ldaddal x1, x2, [x3]
-		site := m.foff + 0x1004
-		binary.LittleEndian.PutUint32(b[site:], ldaddal)
-		r := &lseRewriter{}
-		rewriteCodeLse(b, m, Options{NoLse: true}, r)
-		done, left := r.apply(b)
-		w := binary.LittleEndian.Uint32(b[site:])
-		if name == "/usr/lib/system/libcorecrypto.dylib" {
-			if done != 0 || left != 0 || w != ldaddal {
-				t.Errorf("corecrypto: %d done, %d left, site %#08x", done, left, w)
-			}
-			continue
+// TestLsePlace rewrites two sites of an image into a hole after its mapping: one where X30 is
+// overwritten by a call (a BL to a shared body), one followed by RET (a stub).
+func TestLsePlace(t *testing.T) {
+	b, m := pauthImage("/usr/lib/libobjc.A.dylib")
+	const ldaddal = 0xF8E10062 // ldaddal x1, x2, [x3]
+	put := func(off uint64, w uint32) { binary.LittleEndian.PutUint32(b[off:], w) }
+	get := func(off uint64) uint32 { return binary.LittleEndian.Uint32(b[off:]) }
+	// __text is 8 bytes at +0x1000 in pauthImage: make it 16.
+	lc := m.foff + 32
+	binary.LittleEndian.PutUint64(b[lc+72+40:], 16)
+	put(m.foff+0x1000, ldaddal)
+	put(m.foff+0x1004, 0x94000010) // bl
+	put(m.foff+0x1008, ldaddal)
+	put(m.foff+0x100C, insnRet)
+	// A cache's header with the one mapping, before the image.
+	copy(b, "dyld_v1  arm64e")
+	binary.LittleEndian.PutUint32(b[0x10:], 0x200)
+	binary.LittleEndian.PutUint32(b[0x14:], 1)
+	binary.LittleEndian.PutUint64(b[0x200:], m.addr)
+	binary.LittleEndian.PutUint64(b[0x208:], m.size)
+	binary.LittleEndian.PutUint64(b[0x210:], m.foff)
+	binary.LittleEndian.PutUint32(b[0x218:], 5)
+	binary.LittleEndian.PutUint32(b[0x21C:], 5)
+	sites, maps, err := lseFileSites(b, 0)
+	if err != nil || len(sites) != 2 {
+		t.Fatalf("%d sites, %v", len(sites), err)
+	}
+	_ = maps
+	gap := &lseGap{lo: m.addr + m.size + 0x4000, hi: m.addr + m.size + 0x14000, bodies: map[uint64]uint64{}}
+	gap.next = gap.lo
+	st := lsePlace([][]byte{b}, sites, []*lseGap{gap})
+	if st.called != 1 || st.stubbed != 1 || st.left != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+	in, _ := decodeLse(ldaddal)
+	first := get(m.foff + 0x1000)
+	if first&0xFC000000 != insnBl {
+		t.Fatalf("site 1: %#08x, want a BL", first)
+	}
+	a := m.addr + 0x1000 + uint64(int64(int32(first<<6))>>4)
+	body := lseCode(in, 0)
+	for i, w := range body {
+		if got := gap.words[(a-gap.lo)/4+uint64(i)]; got != w {
+			t.Fatalf("body word %d: %#08x, want %#08x", i, got, w)
 		}
-		if done != 1 || left != 0 || w&0xFC000000 != 0x14000000 {
-			t.Fatalf("%d done, %d left, site %#08x", done, left, w)
+	}
+	second := get(m.foff + 0x1008)
+	if second&0xFC000000 != 0x14000000 {
+		t.Fatalf("site 2: %#08x, want a B", second)
+	}
+	stub := m.addr + 0x1008 + uint64(int64(int32(second<<6))>>4)
+	sw := gap.words[(stub-gap.lo)/4:][:4]
+	if sw[0] != insnStrX30Pre || sw[2] != insnLdrX30Post || sw[3] != branch(stub+12, m.addr+0x100C) {
+		t.Errorf("stub %#08x", sw)
+	}
+	f := lseFile([]*lseGap{gap})
+	maps2, err := plainMappings(f)
+	if err != nil || len(maps2) != 1 || maps2[0].addr != gap.lo || maps2[0].initp != 5 {
+		t.Fatalf("file mappings %+v %v", maps2, err)
+	}
+}
+
+func TestLrDead(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		words []uint32
+		dead  bool
+	}{
+		{"a call", []uint32{0xD503201F, 0x94000010}, true},
+		{"ret", []uint32{insnRet}, false},
+		{"epilogue reload", []uint32{0xA8C17BFD, insnRet}, true},                // ldp x29, x30, [sp], #16
+		{"stp x29, x30 (shrink-wrapped prologue)", []uint32{0xA9BF7BFD}, false}, // reads X30
+		{"mov x0, x30", []uint32{0xAA1E03E0}, false},
+		{"b.ne to a call / ret", []uint32{0x54000041, 0x94000010, insnRet}, false}, // b.ne +8: one way returns
+		{"cbz to a call, else a call", []uint32{0xB4000040, 0x94000010, 0x94000010}, true},
+		{"br x16 (a tail call)", []uint32{0xD61F0200}, false},
+		{"autibsp", []uint32{0xD50323FF}, false},
+		{"off the end", []uint32{0xD503201F}, false},
+	} {
+		b := make([]byte, 4+4*len(c.words))
+		for i, w := range c.words {
+			binary.LittleEndian.PutUint32(b[4+4*i:], w)
 		}
-		siteAddr := m.addr + 0x1004
-		target := siteAddr + uint64(int64(int32(w<<6))>>4)
-		if target < m.addr+0x1008 || target >= m.addr+0x2000 {
-			t.Fatalf("trampoline at %#x: not in the padding after __text", target)
-		}
-		in, _ := decodeLse(ldaddal)
-		want := lseTrampoline(in, target, siteAddr+4)
-		for i, x := range want {
-			if got := binary.LittleEndian.Uint32(b[m.foff+target-m.addr+uint64(i)*4:]); got != x {
-				t.Fatalf("trampoline word %d: %#08x, want %#08x", i, got, x)
-			}
-		}
-		if got := binary.LittleEndian.Uint32(b[m.foff+0x2000:]); got != 0xDAC101A9 {
-			t.Errorf("__const changed: %#08x", got)
+		if got := lrDead(b, 0, 0, uint64(len(b))); got != c.dead {
+			t.Errorf("%s: %v, want %v", c.name, got, c.dead)
 		}
 	}
 }

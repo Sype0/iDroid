@@ -385,12 +385,6 @@ func rewriteStubs(b []byte, m mapping) int {
 // the executable mapping m (an image's __TEXT, header first, is in one mapping), and for
 // a host without PAuth the stubs of a mapping without any.
 func rewriteCode(b []byte, m mapping, o Options) int {
-	return rewriteCodeLse(b, m, o, nil)
-}
-
-// rewriteCodeLse is rewriteCode, noting in lse (where not nil) the LSE sites and the padding
-// of each image for a host without LSE (lse.go).
-func rewriteCodeLse(b []byte, m mapping, o Options, lse *lseRewriter) int {
 	n, images := 0, 0
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
@@ -412,11 +406,7 @@ func rewriteCodeLse(b []byte, m mapping, o Options, lse *lseRewriter) int {
 			cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
 			lc += size
 		}
-		keep := codeKeep[installName(b, cmds)]
-		if lse != nil {
-			lse.addImage(b, m, h, cmds, keep)
-		}
-		if keep {
+		if codeKeep[installName(b, cmds)] {
 			continue
 		}
 		for _, c := range cmds {
@@ -858,19 +848,11 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 		if err != nil {
 			return err
 		}
-		var lse *lseRewriter
-		if o.NoLse {
-			lse = &lseRewriter{}
-		}
 		for _, m := range plain {
 			if m.initp&4 != 0 {
 				rewriteTpidrro(b, m)
-				rewriteCodeLse(b, m, o, lse)
+				rewriteCode(b, m, o)
 			}
-		}
-		if lse != nil {
-			done, left := lse.apply(b)
-			lse.report(filepath.Base(path), done, left)
 		}
 		if patch {
 			_, err = applyCodePatches(b)
@@ -1057,5 +1039,11 @@ func cacheCmd(args []string) error {
 			return err
 		}
 	}
-	return prepareCache(dir, o, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) })
+	if err := prepareCache(dir, o, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
+		return err
+	}
+	if o.NoLse {
+		return rewriteLseCache(dir)
+	}
+	return nil
 }

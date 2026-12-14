@@ -30,7 +30,7 @@ func lseLayoutCmd(args []string) error {
 	}
 	var spans []span
 	var sites []uint64
-	padding := uint64(0)
+	dead := 0
 	for _, p := range all {
 		if discardCacheFile(filepath.Base(p)) {
 			continue
@@ -50,41 +50,17 @@ func lseLayoutCmd(args []string) error {
 			return err
 		}
 		if string(b[:7]) == "dyld_v1" {
-			maps, err := plainMappings(b)
+			found, maps, err := lseFileSites(b, 0)
 			if err != nil {
 				return err
 			}
 			for _, m := range maps {
 				spans = append(spans, span{m.addr, m.addr + m.size, m.initp, filepath.Base(p)})
-				if m.initp&4 == 0 {
-					continue
-				}
-				r := &lseRewriter{}
-				end := m.foff + m.size
-				for h := m.foff; h+32 <= end; h += 0x1000 {
-					if le.Uint32(b[h:]) != machMagic64 || le.Uint32(b[h+4:]) != cpuTypeArm64 {
-						continue
-					}
-					ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
-					if cmdsEnd > end {
-						continue
-					}
-					var cmds [][3]uint64
-					for i, lc := uint32(0), h+32; i < ncmds && lc+8 <= cmdsEnd; i++ {
-						cmd, size := le.Uint32(b[lc:]), uint64(le.Uint32(b[lc+4:]))
-						if size < 8 || lc+size > cmdsEnd {
-							break
-						}
-						cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
-						lc += size
-					}
-					r.addImage(b, m, h, cmds, codeKeep[installName(b, cmds)])
-				}
-				for _, s := range r.sites {
-					sites = append(sites, s.addr)
-				}
-				for _, pl := range r.pools {
-					padding += pl.end - pl.addr
+			}
+			for _, s := range found {
+				sites = append(sites, s.addr)
+				if lrDead(b, s.off, s.secLo, s.secHi) {
+					dead++
 				}
 			}
 		}
@@ -136,7 +112,7 @@ func lseLayoutCmd(args []string) error {
 		}
 		far[best>>27]++
 	}
-	fmt.Printf("LSE sites: %d; within a branch of a gap: %d; padding: %.2f MiB\n", len(sites), reach, float64(padding)/(1<<20))
+	fmt.Printf("LSE sites: %d; within a branch of a gap: %d; X30 free after: %d\n", len(sites), reach, dead)
 	var keys []uint64
 	for k := range far {
 		keys = append(keys, k)

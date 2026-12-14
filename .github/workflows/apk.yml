@@ -206,7 +206,7 @@ jobs:
   # The firmware, prepared as a phone without LSE prepares it (IDROID_FWPREP_NOLSE=1: on this
   # runner, which has LSE, as on a Snapdragon 685), then run: the cache's code goes through the
   # trampolines (tools/fwprep/lse.go). How many sites each subcache had and how many were
-  # rewritten is in the install's log; then programs of the firmware and a boot of launchd are
+  # rewritten is in the install's log (tools/fwprep/lsecache.go); then programs of the firmware and a boot of launchd are
   # run as scripts/run.sh does (IDROID_TARGET=local). A check, not a gate: the APK does not wait.
   firmware:
     needs: build
@@ -242,9 +242,7 @@ jobs:
             -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
             < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tee install.log | tail -80
           rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
-          grep 'fwprep: lse' install.log | awk '{d+=$4; l+=$6} END {
-            printf "LSE sites: %d rewritten, %d left to ikernel (%.2f%% rewritten)\n", d, l, d+l ? 100*d/(d+l) : 0 }' \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+          grep 'fwprep: lse' install.log | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Layout (where more trampolines could go)
         run: |
           DIR=$(dirname "$(find "$IDROID_LOCAL_DIR/root" -name 'dyld_shared_cache_arm64e' | head -1)")
