@@ -1,143 +1,144 @@
-# Builds the Android app with every part (ikernel, fwprep, the GPU path, the speaker's driver,
-# the IPA installer and DNS bridge) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
-# artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
-# once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
+# iDroid for Armv8.0 (Cortex-A73/A53, e.g. Snapdragon 685): builds the app on GitHub's own
+# runners, so it runs in a fork.
 #
-# Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
-# project's key, so a build installs over the last one. Without it (pull requests from forks)
-# a key made for the run signs it; a tag will not be released that way.
+# What changes for a processor without LSE atomics is built here from this tree: ikernel
+# (kernel/lse.cpp: the rest done in software), fwprep (tools/fwprep/lse.go: the shared cache's
+# LSE instructions become branches to exclusive-access loops) and the app. The parts built with
+# Xcode (the speaker's driver, the IPA installer, the DNS bridge, the camera provider, the Metal
+# bundle) and the GPU path (gpu-host, reims-vgpu, Turnip) change nothing for it: they are taken
+# from upstream's release this branch is based on (UPSTREAM_TAG), and are plain Armv8.0 code.
+#
+# Signing: the secret ANDROID_KEYSTORE (a PKCS#12 store, base64; password "android", alias
+# "debug") signs every build with one key, so a new build installs over the last.
 name: APK
 
 on:
   push:
-    branches: [main]
+    branches: [armv8.0]
     tags: ['v*']
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
-  pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+    paths-ignore: ['site/**', '**/*.md']
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Also publish the build as a release under this tag, e.g. v0.7.1-armv8.0'
+        required: false
+        default: ''
 
-# A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
-# the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
-# none, so each pull request would build Turnip and the Metal bundle for itself.
 concurrency:
   group: apk-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  NDK_VERSION: 29.0.14206865
+  UPSTREAM_TAG: v0.7.1
+
 jobs:
-  build:
-    runs-on: xcode-27
-    timeout-minutes: 120
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      # The library takes the metallibs committed in reims-vgpu's working copy, as a Linux host
-      # does, not ones this runner's Xcode compiles: its build script then watches nothing of
-      # Xcode's, whose paths and times differ from runner to runner, and a kept target directory
-      # stays fresh (gpu/README.md).
-      RVG_COMMITTED_METALLIBS: 1
+  # The LSE rewrite and the software LSE, run: on an arm64 runner (which has LSE: there the
+  # instructions themselves check the tests' model) and under qemu as a Cortex-A53, an Armv8.0
+  # processor, where every LSE instruction traps and kernel/lse.cpp does it.
+  lse:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
-
-      - name: Toolchains
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Tools
         run: |
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-          test -d "$ANDROID_HOME/ndk/29.0.14206865"
-          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
-          xcrun --sdk iphoneos --show-sdk-version
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user clang >/dev/null
+      - name: fwprep tests (the host's processor)
+        working-directory: tools/fwprep
+        run: CC=clang CXX=clang++ go test -count=1 -run 'TestLse|TestHostOptions|TestRewrite|TestCode|TestPatch' -v . 2>&1 | grep -v -e __packed -e cdefs.h | tail -40
+      - name: LSE tests on an Armv8.0 processor (qemu cortex-a53)
+        working-directory: tools/fwprep
+        run: |
+          set -o pipefail
+          LSE_HARNESS_WRAPPER="qemu-aarch64 -cpu cortex-a53" CC=clang CXX=clang++ \
+            go test -count=1 -run 'TestLse(Trampolines|Emulation)Runs' -v . 2>&1 | grep -v -e __packed -e cdefs.h | tail -20
 
-      - uses: actions/setup-go@v7
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the app's version comes from git describe
+
+      - uses: actions/setup-go@v5
         with:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
-      # reims-vgpu's build (Rust) is most of the time: its dependencies, its target directory and
-      # the two working copies themselves are kept between runs, per pinned sources (gpu/sources.lock)
-      # and patches. scripts/gpu-sources.sh is in no key: a change to it changes no source, and it
-      # brings a kept working copy to what it would make anew.
-      # The working copies are kept because cargo goes by the sources' times: a new clone is
-      # newer than a kept target directory, and every crate of the two is built again.
-      - uses: actions/cache@v6
+      - uses: actions/setup-java@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            work/src/reims-vgpu
-            work/src/metal2vulkan
-          key: gpu2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
-          restore-keys: gpu2-
+          distribution: temurin
+          java-version: '21'
 
-      # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
-      # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
-      # its notices changed.
-      - uses: actions/cache@v6
-        id: driver
-        with:
-          path: build/gpu/driver
-          key: driver-${{ hashFiles('gpu/sources.lock', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
-
-      # The Metal bundle is built from the same sources and this tree's gpu/bundle alone, with
-      # the Xcode this file names: kept whole, and not built where nothing of that changed.
-      - uses: actions/cache@v6
-        id: bundle
-        with:
-          path: |
-            build/gpu/bundle/reims-graphics.bundle
-            build/gpu/bundle-watch/reims-graphics.bundle
-            build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
-
-      - name: GPU sources
+      - name: Toolchains
         run: |
-          # Working copies kept from another pin or other patches (restore-keys) get the patches
-          # applied anew in place, which leaves the files no patch changed their times. One that
-          # cannot be (kept from before the patches were a series, or a patch that does not
-          # apply) is cloned anew, beside the target directory, which keeps the dependencies' builds.
-          # A kept working copy that matches keeps its index's time: git's reads write it anew, and
-          # reims-vgpu's library is built again (its link, minutes) where the index is newer than
-          # its last build. The same HEAD is the same sources: gpu-sources.sh's commits are the
-          # same from any run.
-          IDX=work/src/reims-vgpu/.git/index
-          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
-          if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
-          if scripts/gpu-sources.sh; then
-            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
-              touch -r "$RUNNER_TEMP/index-time" $IDX
-            fi
-          else
-            for d in work/src/reims-vgpu work/src/metal2vulkan; do
-              git -C $d status --short | head -20
-              git -C $d log --oneline -30 | cat || true
-            done
-            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
-            scripts/gpu-sources.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build cmake zip unzip >/dev/null
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" --install "platforms;android-36" "build-tools;36.0.0" "ndk;$NDK_VERSION" >/dev/null
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Parts from upstream's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p work/upstream
+          gh release download "$UPSTREAM_TAG" -R tiann/iDroid -p '*.apk' -D work/upstream
+          X=work/upstream/x
+          unzip -q -o work/upstream/*.apk 'lib/*' 'assets/*' -d $X
+          L=$X/lib/arm64-v8a A=$X/assets
+          # The GPU's host and library (build-gpu.sh's places), the Metal bundles.
+          mkdir -p build/gpu/host/bin build/gpu/host/lib build/gpu/bundle build/gpu/bundle-watch build/gpu/driver
+          cp $L/libgpuhost.so build/gpu/host/bin/gpu-host
+          cp $L/libreims_vgpu.so build/gpu/host/lib/libreims_vgpu.so
+          cp $L/libreims_vgpu_compile.so build/gpu/host/bin/reims-vgpu-compile
+          cp -R $A/gpu/reims-graphics.bundle build/gpu/bundle/
+          [ ! -d $A/gpu-watch ] || cp -R $A/gpu-watch/reims-graphics.bundle build/gpu/bundle-watch/
+          # Turnip and what loads it, with their licenses (the release's notices from Mesa on).
+          for f in libvulkan_freedreno.so libhook_impl.so libmain_hook.so libfile_redirect_hook.so \
+                   libgsl_alloc_hook.so libidroid_vulkan.so; do
+            [ ! -f $L/$f ] || cp $L/$f build/gpu/driver/
+          done
+          sed -n '/^== Mesa/,$p' $A/NOTICES.txt > build/gpu/driver/LICENSES.txt
+          # iOS's side: the speaker's driver, the daemons, the camera provider, the IPA clip.
+          mkdir -p build/guest-audio build/guest-audio-mac build/guest-installer build/guest-dns build/camera
+          cp -R $A/audio/iDroidAudio.driver build/guest-audio/
+          [ ! -d $A/audio-mac ] || cp -R $A/audio-mac/iDroidAudio.driver build/guest-audio-mac/
+          cp $A/daemons/idroid-installd build/guest-installer/
+          cp $A/daemons/idroid-dns build/guest-dns/
+          [ ! -f $A/daemons-mac/idroid-dns ] || cp $A/daemons-mac/idroid-dns build/guest-dns/idroid-dns-mac
+          [ ! -f $A/camera/ISP.mediacapture ] || cp $A/camera/ISP.mediacapture build/camera/
+          [ ! -d $A/clip ] || { mkdir -p build/guest-installer/clip && cp -R $A/clip/Payload build/guest-installer/clip/; }
+          # The Metal bundle speaks the wire version ikernel does.
+          WIRE=$(grep -o 'kRgfxWireVersion = [0-9]*' kernel/gpu.cpp | grep -o '[0-9]*$' || true)
+          if [ -n "$WIRE" ] && [ ! -e "build/gpu/bundle/reims-graphics.bundle/wire-version-$WIRE" ]; then
+            echo "::error::upstream's Metal bundle is not wire version $WIRE (kernel/gpu.cpp)"; exit 1
           fi
-          cd work/src/reims-vgpu
-          rustup toolchain install   # the one its rust-toolchain.toml names
-          rustup target add aarch64-linux-android
 
       - name: ikernel
         run: scripts/build.sh
-      - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
+
+      - name: No LSE (Armv8.1) instruction outside runtime-checked helpers
         run: |
-          scripts/build-camera.sh
-          scripts/build-audio.sh
-          scripts/build-installer.sh
-          scripts/build-dns.sh
-      - name: GPU library, Metal bundle, host
-        env:
-          BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
-      - name: Turnip and libadrenotools (gpu-host --driver)
-        if: steps.driver.outputs.cache-hit != 'true'
-        run: |
-          brew install meson bison flex glslang
-          python3 -m pip install --user --break-system-packages mako packaging pyyaml
-          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
+          OBJDUMP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          "$OBJDUMP" -d --no-show-raw-insn build/android/ikernel \
+            | awk '/>:$/{fn=$2} /\t(cas|casp|ld(add|clr|eor|set|smax|smin|umax|umin)|st(add|clr|eor|set|smax|smin|umax|umin)|swp)(a|l|al)?(b|h)?\t/{print fn}' \
+            | sort | uniq -c > lse.txt || true
+          cat lse.txt
+          # compiler-rt's outlined helpers (__aarch64_*) test for LSE first; anything else traps.
+          if grep -v '__aarch64_' lse.txt | grep -q .; then echo "::error::LSE instructions in ikernel"; exit 1; fi
 
       - name: Signing key
         env:
@@ -146,49 +147,131 @@ jobs:
           mkdir -p build
           if [ -n "$KEYSTORE" ]; then
             echo "$KEYSTORE" | base64 --decode > build/debug.keystore
-          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
           else
             echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
           fi
 
       - name: APK
         run: |
+          set -o pipefail
           scripts/build-apk.sh | tee build/apk.log
-          # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
-          NAME=iDroid-${GITHUB_REF_NAME//\//-}
-          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
+          NAME=iDroid-armv8.0-$(git rev-parse --short HEAD)
+          [[ "$GITHUB_REF" != refs/tags/* ]] || NAME=iDroid-armv8.0-${GITHUB_REF_NAME//\//-}
+          [ -z "${{ inputs.release_tag }}" ] || NAME=iDroid-${{ inputs.release_tag }}
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
-          (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
+          mkdir -p ikernel-out && cp build/android/ikernel ikernel-out/
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.NAME }}
           path: out/
           if-no-files-found: error
 
+      # For the firmware check (firmware.yml).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ikernel
+          path: ikernel-out/ikernel
+
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    needs: [build, lse]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v4
         with:
           path: out
+          pattern: iDroid-*
           merge-multiple: true
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          TAG=$GITHUB_REF_NAME
+          TAG="${{ inputs.release_tag }}"
+          [ -n "$TAG" ] || TAG=$GITHUB_REF_NAME
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/*.apk --clobber
+            gh release upload "$TAG" out/*.apk out/*.sha256 --clobber
           else
-            gh release create "$TAG" out/*.apk --title "iDroid ${TAG#v}" --latest --generate-notes \
-              --verify-tag
+            gh release create "$TAG" out/*.apk out/*.sha256 --target "$GITHUB_SHA" \
+              --title "iDroid ${TAG#v} (Armv8.0)" --prerelease \
+              --notes "iDroid for Armv8.0 processors without LSE atomics (Cortex-A73/A53, e.g. Snapdragon 685). Based on upstream ${UPSTREAM_TAG}."
           fi
+
+  # The firmware, prepared as a phone without LSE prepares it (IDROID_FWPREP_NOLSE=1: on this
+  # runner, which has LSE, as on a Snapdragon 685), then run: the cache's code goes through the
+  # trampolines (tools/fwprep/lse.go). How many sites each subcache had and how many were
+  # rewritten is in the install's log; then programs of the firmware and a boot of launchd are
+  # run as scripts/run.sh does (IDROID_TARGET=local). A check, not a gate: the APK does not wait.
+  firmware:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      IDROID_TARGET: local
+      IDROID_LOCAL_DIR: ${{ github.workspace }}/work/local
+      IDROID_FWPREP_NOLSE: '1'
+      IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          name: ikernel
+          path: build/android
+      - name: fwprep
+        run: |
+          chmod 755 build/android/ikernel
+          scripts/build-fwprep.sh host
+          df -h /
+          mkdir -p "$IDROID_LOCAL_DIR"
+      - name: IPSW
+        run: time curl -fsSL --retry 5 --retry-all-errors -C - -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
+      - name: Install the firmware (LSE rewritten)
+        run: |
+          set -o pipefail
+          time build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
+            -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
+            < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tee install.log | tail -80
+          rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
+          grep 'fwprep: lse' install.log | awk '{d+=$4; l+=$6} END {
+            printf "LSE sites: %d rewritten, %d left to ikernel (%.2f%% rewritten)\n", d, l, d+l ? 100*d/(d+l) : 0 }' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Programs of the firmware
+        run: |
+          R="$IDROID_LOCAL_DIR/root"
+          ls "$R/usr/bin" "$R/bin" 2>/dev/null | head -80 || true
+          for cmd in "/usr/bin/plutil -p /System/Library/CoreServices/SystemVersion.plist" \
+                     "/usr/bin/defaults read /System/Library/CoreServices/SystemVersion.plist" \
+                     "/bin/ls /System/Library" "/usr/bin/sw_vers"; do
+            bin=${cmd%% *}
+            [ -e "$R$bin" ] || { echo "== $bin: not in the firmware"; continue; }
+            echo "== $cmd"
+            timeout 120 scripts/run.sh $cmd 2>&1 | tail -25
+            echo "== exit ${PIPESTATUS[0]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Boot (launchd, 4 minutes)
+        run: |
+          (timeout 240 scripts/run.sh /sbin/launchd > boot.log 2>&1 || true)
+          wc -l boot.log
+          grep -E -i 'illegal instruction|crash|fault' boot.log | head -60 || true
+          echo "Processes seen in the boot's log:" >> "$GITHUB_STEP_SUMMARY"
+          for p in launchd backboardd SpringBoard; do
+            printf '%s: %s lines\n' "$p" "$(grep -c "$p" boot.log)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          tail -60 boot.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: firmware-logs
+          path: |
+            install.log
+            boot.log

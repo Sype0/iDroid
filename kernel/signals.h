@@ -148,3 +148,6 @@ extern "C" int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t d
 extern "C" char idroid_guest_word_fault_lo[];
 extern "C" char idroid_guest_word_fault_hi[];
 extern "C" char idroid_guest_word_recover[];
+extern "C" char idroid_lse_fault_lo[];
+extern "C" char idroid_lse_fault_hi[];
+extern "C" char idroid_lse_recover[];

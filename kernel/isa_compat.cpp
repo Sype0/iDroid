@@ -16,6 +16,7 @@
 #include <new>
 
 #include "lock.h"
+#include "lse.h"
 #include "log.h"
 #include "plain_forms.h"
 #include "vm.h"
@@ -23,7 +24,9 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3, g_lse;
+// LSE instructions done in software, for the log (a count at each power of two).
+uint64_t g_lse_count;
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -292,12 +295,13 @@ void init() {
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
+  g_lse = !(hwcap & HWCAP_ATOMICS);
   if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3 || g_lse)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
-         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
+         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "", g_lse ? " LSE" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -354,6 +358,13 @@ bool emulate(ucontext_t* uc) {
     const unsigned rt = insn & 31;
     if (rt != 31) m.regs[rt] = op == 0xd53be000u ? host_frequency() : host_counter();
     m.pc += 4;
+    return true;
+  }
+  if (g_lse && lse::emulate(m, insn)) {
+    const uint64_t n = __atomic_add_fetch(&g_lse_count, 1, __ATOMIC_RELAXED);
+    if ((n & (n - 1)) == 0 && n >= 1024)
+      ILOG(kLoad, "software LSE: %llu instructions (the last at %#llx)", (unsigned long long)n,
+           (unsigned long long)(m.pc - 4));
     return true;
   }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;

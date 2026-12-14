@@ -59,18 +59,20 @@ func TestHostOptions(t *testing.T) {
 		ldar    bool
 		noPauth bool
 		noLse2  bool
+		noLse   bool
 	}{
-		{"Android without RCpc, PAuth or LSE2", "android", "arm64", hw(), true, true, true},
-		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false},
-		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapUSCAT), true, false, false},
-		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT), false, true, false},
-		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false, true},
-		{"Linux without RCpc, PAuth or LSE2", "linux", "arm64", hw(), true, true, true},
-		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false},
-		{"not arm64", "android", "386", hw(), false, false, false},
+		{"Android without RCpc, PAuth, LSE2 or LSE (Armv8.0)", "android", "arm64", hw(), true, true, true, true},
+		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT, hwcapATOMICS), false, false, false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapUSCAT, hwcapATOMICS), true, false, false, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT, hwcapATOMICS), false, true, false, false},
+		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapATOMICS), false, false, true, false},
+		{"Android without LSE", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false, true},
+		{"Linux without RCpc, PAuth, LSE2 or LSE", "linux", "arm64", hw(), true, true, true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false, false},
+		{"not arm64", "android", "386", hw(), false, false, false, false},
 	} {
 		got := hostOptions(c.goos, c.goarch, c.hwcap)
-		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2}); got != want {
+		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2, NoLse: c.noLse}); got != want {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, want)
 		}
 	}

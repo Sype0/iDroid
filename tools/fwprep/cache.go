@@ -385,6 +385,12 @@ func rewriteStubs(b []byte, m mapping) int {
 // the executable mapping m (an image's __TEXT, header first, is in one mapping), and for
 // a host without PAuth the stubs of a mapping without any.
 func rewriteCode(b []byte, m mapping, o Options) int {
+	return rewriteCodeLse(b, m, o, nil)
+}
+
+// rewriteCodeLse is rewriteCode, noting in lse (where not nil) the LSE sites and the padding
+// of each image for a host without LSE (lse.go).
+func rewriteCodeLse(b []byte, m mapping, o Options, lse *lseRewriter) int {
 	n, images := 0, 0
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
@@ -406,7 +412,11 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 			cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
 			lc += size
 		}
-		if codeKeep[installName(b, cmds)] {
+		keep := codeKeep[installName(b, cmds)]
+		if lse != nil {
+			lse.addImage(b, m, h, cmds, keep)
+		}
+		if keep {
 			continue
 		}
 		for _, c := range cmds {
@@ -708,13 +718,20 @@ type Options struct {
 	Ldar    bool // LDAPR to LDAR: for a host without RCpc
 	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
 	NoLse2  bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
+	NoLse   bool // LSE atomics to branches to exclusive-access loops: for a host without LSE (lse.go)
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
 // installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
-	return hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+	o := hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+	// IDROID_FWPREP_NOLSE=1 prepares a cache for a device without LSE elsewhere (CI checks the
+	// rewritten cache on a host that has LSE).
+	if os.Getenv("IDROID_FWPREP_NOLSE") == "1" {
+		o.NoLse = true
+	}
+	return o
 }
 
 func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
@@ -724,14 +741,16 @@ func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
 		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
 		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
 		NoLse2:  linux && arm64 && !hwcap(hwcapUSCAT),
+		NoLse:   linux && arm64 && !hwcap(hwcapATOMICS),
 	}
 }
 
 const (
-	atHWCap    = 16
-	hwcapLRCPC = 1 << 15
-	hwcapUSCAT = 1 << 25 // LSE2
-	hwcapPACA  = 1 << 30
+	atHWCap      = 16
+	hwcapATOMICS = 1 << 8 // LSE
+	hwcapLRCPC   = 1 << 15
+	hwcapUSCAT   = 1 << 25 // LSE2
+	hwcapPACA    = 1 << 30
 )
 
 // hostHWCap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
@@ -839,11 +858,19 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 		if err != nil {
 			return err
 		}
+		var lse *lseRewriter
+		if o.NoLse {
+			lse = &lseRewriter{}
+		}
 		for _, m := range plain {
 			if m.initp&4 != 0 {
 				rewriteTpidrro(b, m)
-				rewriteCode(b, m, o)
+				rewriteCodeLse(b, m, o, lse)
 			}
+		}
+		if lse != nil {
+			done, left := lse.apply(b)
+			lse.report(filepath.Base(path), done, left)
 		}
 		if patch {
 			_, err = applyCodePatches(b)
@@ -1016,6 +1043,7 @@ func cacheCmd(args []string) error {
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
 	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
+	fl.BoolVar(&o.NoLse, "nolse", o.NoLse, "rewrite LSE atomics to branches to exclusive-access loops, for a device without LSE (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()

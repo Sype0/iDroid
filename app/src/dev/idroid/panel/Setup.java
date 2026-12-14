@@ -43,10 +43,13 @@ final class Setup {
         return storageNeededWhole(c) - FirmwareDownload.total(c);
     }
 
-    /** The processor's features ikernel needs (README): LSE atomics. */
-    private static final String[] CPU_REQUIRED = {"atomics"};
-    /** Those it can do without: rewritten in the shared cache, the rest done in software. */
-    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg", "sha3"};
+    /** The processor's features ikernel needs (README): none past Armv8.0 in this build. */
+    private static final String[] CPU_REQUIRED = {};
+    /**
+     * Those it can do without: rewritten in the shared cache, the rest done in software. LSE
+     * atomics (Armv8.1) become exclusive-access loops (tools/fwprep/lse.go, kernel/lse.cpp).
+     */
+    private static final String[] CPU_EMULATED = {"atomics", "lrcpc", "jscvt", "paca", "pacg", "sha3"};
 
     private Setup() { }
 

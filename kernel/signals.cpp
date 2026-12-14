@@ -1006,6 +1006,12 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // A write into a write-protected CoW snapshot range: restore writability and retry.
   if (sig == SIGSEGV &&
       memobj::handle_write_fault(sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault in software LSE (lse.cpp) gives up on the instruction, which then traps as it would.
+  if ((sig == SIGSEGV || sig == SIGBUS) && pc >= reinterpret_cast<uint64_t>(idroid_lse_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_lse_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_lse_recover);
+    return;
+  }
   // A fault accessing a guest word in store32 or cas32 returns -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
