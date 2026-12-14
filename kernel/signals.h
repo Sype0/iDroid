@@ -29,7 +29,7 @@ struct ThreadHost {
   uint32_t pending_sigs;   // +80: per-thread pending Darwin signals (checked in entry.S)
   uint32_t guest_sigmask;  // +84: per-thread blocked Darwin signals (checked in entry.S)
   int32_t suspend_count;   // +88: Mach thread_suspend outstanding count (checked in entry.S)
-  uint32_t _fast_pad;      // +92: keep fast_q 16-byte aligned
+  uint32_t traps;          // +92: how many it has made (trap.cpp: when to look at the quiescent counter)
   alignas(16) uint64_t fast_q[64];  // +96: saved guest q0..q31 (512 bytes)
   alignas(16) ucontext_t fast_uc;   // +608: guest register frame for userspace fast svc
   // Mach thread_suspend completion state from another thread of the process: whether the
